@@ -1,0 +1,65 @@
+# ==============================================================================
+# Docker Compose Override Example
+# Copy this to docker-compose.override.yml to customize your local setup
+# ==============================================================================
+#
+# Usage:
+#   cp docker/docker-compose.override.yml.example docker-compose.override.yml
+#   # Edit docker-compose.override.yml
+#   docker-compose up
+#
+# Note: docker-compose.override.yml is automatically loaded by docker-compose
+#       and is in .gitignore (won't be committed)
+#
+# ==============================================================================
+
+version: '3.9'
+
+services:
+  backend:
+    # Override port mapping
+    # ports:
+    #   - "8081:8080"
+
+    # Add more environment variables
+    # environment:
+    #   - RUST_LOG=debug
+    #   - CUSTOM_VAR=value
+
+    # Mount local scripts for development
+    # volumes:
+    #   - ./scripts:/app/scripts:ro
+
+    # Increase resource limits
+    # deploy:
+    #   resources:
+    #     limits:
+    #       cpus: '4.0'
+    #       memory: 8G
+
+  frontend:
+    # Override port mapping
+    # ports:
+    #   - "3000:5173"
+
+    # Enable hot reload for development
+    # volumes:
+    #   - ./frontend/src:/app/src:ro
+    #   - ./frontend/public:/app/public:ro
+
+    # Override Vite configuration
+    # environment:
+    #   - VITE_PORT=3000
+
+# Custom volumes (example)
+# volumes:
+#   custom_data:
+#     driver: local
+
+# Custom network configuration (example)
+# networks:
+#   flashduel_network:
+#     driver: bridge
+#     ipam:
+#       config:
+#         - subnet: 172.28.0.0/16

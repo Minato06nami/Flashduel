@@ -1,0 +1,188 @@
+# ==============================================================================
+# FlashDuel Docker Compose - Production-Ready Multi-Service Orchestration
+# ==============================================================================
+#
+# Architecture:
+#   - Backend: Linera contracts + service (8080)
+#   - Frontend: React + Vite dev server (5173)
+#   - Shared volume for .env synchronization
+#   - Health checks with automatic restart policies
+#
+# Usage:
+#   docker-compose up           # Start all services (foreground)
+#   docker-compose up -d        # Start all services (background)
+#   docker-compose logs -f      # Follow logs
+#   docker-compose down         # Stop and remove containers
+#   docker-compose down -v      # Stop and remove volumes (full reset)
+#
+# ==============================================================================
+
+version: '3.9'
+
+services:
+  # ----------------------------------------------------------------------------
+  # Backend Service - Linera Contracts + Service + Background Jobs
+  # ----------------------------------------------------------------------------
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+      args:
+        LINERA_VERSION: 0.15.6
+    container_name: flashduel-backend
+    hostname: backend
+
+    # Restart policy for production reliability
+    restart: unless-stopped
+
+    # Port mappings
+    ports:
+      - "8080:8080"
+
+    # Environment variables (can be overridden with .env file)
+    environment:
+      - RUST_LOG=${RUST_LOG:-info}
+      - LINERA_WALLET=/data/wallet.json
+      - LINERA_STORAGE=rocksdb:/data/linera.db
+      - FAUCET_URL=https://faucet.testnet-conway.linera.net
+
+    # Volume mounts for persistence
+    volumes:
+      # Persistent wallet and chain data
+      - linera_data:/data
+      # Shared volume for frontend .env
+      - shared_config:/app/frontend
+      # Logs directory for debugging
+      - backend_logs:/logs
+      # Background service logs
+      - ./scripts/logs:/app/scripts/logs
+
+    # Health check configuration
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/"]
+      interval: 30s
+      timeout: 10s
+      start_period: 180s  # Allow 3 minutes for deployment
+      retries: 5
+
+    # Resource limits (adjust based on your system)
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 4G
+        reservations:
+          cpus: '1.0'
+          memory: 2G
+
+    # Logging configuration
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    networks:
+      - flashduel_network
+
+  # ----------------------------------------------------------------------------
+  # Frontend Service - React + Vite Dev Server
+  # ----------------------------------------------------------------------------
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: flashduel-frontend
+    hostname: frontend
+
+    # Restart policy
+    restart: unless-stopped
+
+    # Port mappings
+    ports:
+      - "5173:5173"
+
+    # Environment variables
+    environment:
+      - NODE_ENV=development
+      - VITE_PORT=5173
+      - VITE_HOST=0.0.0.0
+
+    # Volume mounts
+    volumes:
+      # Shared config from backend
+      - shared_config:/app/shared:ro
+      # Frontend logs
+      - frontend_logs:/logs
+      # Hot reload for development (optional)
+      - ./frontend/src:/app/src:ro
+
+    # Dependency: Wait for backend to be healthy
+    depends_on:
+      backend:
+        condition: service_healthy
+
+    # Health check
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5173/"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+    # Resource limits
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+
+    # Logging configuration
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    networks:
+      - flashduel_network
+
+# ==============================================================================
+# Volumes - Persistent Storage
+# ==============================================================================
+volumes:
+  # Backend persistent data (wallet, chain state)
+  linera_data:
+    driver: local
+    labels:
+      com.flashduel.description: "Linera wallet and chain database"
+
+  # Shared configuration (frontend .env)
+  shared_config:
+    driver: local
+    labels:
+      com.flashduel.description: "Shared configuration between backend and frontend"
+
+  # Backend logs
+  backend_logs:
+    driver: local
+    labels:
+      com.flashduel.description: "Backend service logs"
+
+  # Frontend logs
+  frontend_logs:
+    driver: local
+    labels:
+      com.flashduel.description: "Frontend service logs"
+
+# ==============================================================================
+# Networks - Internal Service Communication
+# ==============================================================================
+networks:
+  flashduel_network:
+    driver: bridge
+    labels:
+      com.flashduel.description: "Internal network for FlashDuel services"

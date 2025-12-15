@@ -1,0 +1,134 @@
+# ==============================================================================
+# FlashDuel Backend Dockerfile
+# Multi-stage build for Linera contracts + service orchestration
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# Stage 1: Rust Builder - Compile WASM contracts
+# ------------------------------------------------------------------------------
+FROM rust:1.75-slim AS builder
+
+# Install essential build dependencies
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    pkg-config \
+    libssl-dev \
+    curl \
+    git \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Add wasm32-unknown-unknown target for Linera contracts
+RUN rustup target add wasm32-unknown-unknown
+
+# Set working directory
+WORKDIR /build
+
+# Copy only dependency manifests first for layer caching
+COPY Cargo.toml Cargo.lock ./
+COPY battle/Cargo.toml battle/Cargo.toml
+COPY oracle/Cargo.toml oracle/Cargo.toml
+COPY player/Cargo.toml player/Cargo.toml
+COPY bot/Cargo.toml bot/Cargo.toml
+COPY token/Cargo.toml token/Cargo.toml
+
+# Create dummy source files to cache dependencies
+RUN mkdir -p battle/src oracle/src player/src bot/src token/src && \
+    echo "fn main() {}" > battle/src/lib.rs && \
+    echo "fn main() {}" > oracle/src/lib.rs && \
+    echo "fn main() {}" > player/src/lib.rs && \
+    echo "fn main() {}" > bot/src/lib.rs && \
+    echo "fn main() {}" > token/src/lib.rs && \
+    cargo build --release --target wasm32-unknown-unknown || true
+
+# Copy actual source code
+COPY battle/ battle/
+COPY oracle/ oracle/
+COPY player/ player/
+COPY bot/ bot/
+COPY token/ token/
+
+# Build all contracts
+RUN cargo build --release --target wasm32-unknown-unknown
+
+# Verify WASM artifacts exist
+RUN ls -lh target/wasm32-unknown-unknown/release/*.wasm && \
+    test -f target/wasm32-unknown-unknown/release/battle_contract.wasm && \
+    test -f target/wasm32-unknown-unknown/release/battle_service.wasm && \
+    test -f target/wasm32-unknown-unknown/release/oracle_contract.wasm && \
+    test -f target/wasm32-unknown-unknown/release/oracle_service.wasm && \
+    test -f target/wasm32-unknown-unknown/release/player_contract.wasm && \
+    test -f target/wasm32-unknown-unknown/release/player_service.wasm && \
+    test -f target/wasm32-unknown-unknown/release/bot_contract.wasm && \
+    test -f target/wasm32-unknown-unknown/release/bot_service.wasm
+
+# ------------------------------------------------------------------------------
+# Stage 2: Runtime - Linera CLI + Service Orchestration
+# ------------------------------------------------------------------------------
+FROM debian:bookworm-slim
+
+# Install runtime dependencies
+RUN apt-get update && apt-get install -y \
+    curl \
+    ca-certificates \
+    bash \
+    procps \
+    grep \
+    # Node.js 20 for background services
+    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create non-root user for security
+RUN useradd -m -s /bin/bash linera && \
+    mkdir -p /app /data /logs && \
+    chown -R linera:linera /app /data /logs
+
+# Install Linera CLI (pinned version matching protocol)
+ENV LINERA_VERSION=0.15.6
+RUN curl -L "https://github.com/linera-io/linera-protocol/releases/download/v${LINERA_VERSION}/linera-linux-amd64" \
+    -o /usr/local/bin/linera && \
+    chmod +x /usr/local/bin/linera && \
+    linera --version
+
+# Set working directory
+WORKDIR /app
+
+# Copy WASM artifacts from builder
+COPY --from=builder /build/target/wasm32-unknown-unknown/release/*.wasm /app/target/wasm32-unknown-unknown/release/
+
+# Copy deployment scripts
+COPY run_multichain.bash /app/
+COPY scripts/ /app/scripts/
+RUN chmod +x /app/run_multichain.bash /app/scripts/*.sh
+
+# Copy backend service scripts
+COPY scripts/price_feed.js /app/scripts/
+COPY scripts/battle_monitor.js /app/scripts/
+COPY scripts/battle_resolver.js /app/scripts/
+
+# Create shared volume for frontend .env
+RUN mkdir -p /app/frontend && \
+    chown -R linera:linera /app
+
+# Switch to non-root user
+USER linera
+
+# Environment variables
+ENV PATH="/home/linera/.local/bin:${PATH}"
+ENV LINERA_WALLET="/data/wallet.json"
+ENV LINERA_STORAGE="rocksdb:/data/linera.db"
+ENV RUST_LOG=info
+
+# Expose Linera service port
+EXPOSE 8080
+
+# Health check: Verify service is running and responding
+HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 \
+    CMD curl -f http://localhost:8080/health || exit 1
+
+# Entry point script for deployment + service startup
+COPY docker/backend-entrypoint.sh /app/
+RUN chmod +x /app/backend-entrypoint.sh
+
+ENTRYPOINT ["/app/backend-entrypoint.sh"]

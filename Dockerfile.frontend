@@ -1,0 +1,62 @@
+# ==============================================================================
+# FlashDuel Frontend Dockerfile
+# Node.js + React + Vite with COOP/COEP headers for SharedArrayBuffer
+# ==============================================================================
+
+FROM node:20-alpine
+
+# Install runtime dependencies
+RUN apk add --no-cache \
+    bash \
+    curl \
+    tini
+
+# Create non-root user
+RUN addgroup -g 1001 frontend && \
+    adduser -D -u 1001 -G frontend frontend && \
+    mkdir -p /app /logs && \
+    chown -R frontend:frontend /app /logs
+
+WORKDIR /app
+
+# Copy package files first for layer caching
+COPY frontend/package.json frontend/package-lock.json* ./
+
+# Install dependencies (with retry logic for network issues)
+RUN npm ci --only=production --ignore-scripts || \
+    (sleep 5 && npm ci --only=production --ignore-scripts) || \
+    (sleep 10 && npm ci --only=production --ignore-scripts)
+
+# Install dev dependencies needed for Vite dev server
+RUN npm ci --ignore-scripts || \
+    (sleep 5 && npm ci --ignore-scripts) || \
+    (sleep 10 && npm ci --ignore-scripts)
+
+# Copy frontend source code
+COPY frontend/ .
+
+# Create placeholder .env (will be replaced by backend-generated one)
+RUN touch .env && chown frontend:frontend .env
+
+# Switch to non-root user
+USER frontend
+
+# Environment variables
+ENV NODE_ENV=development
+ENV VITE_PORT=5173
+ENV VITE_HOST=0.0.0.0
+
+# Expose Vite dev server port
+EXPOSE 5173
+
+# Health check: Verify Vite server is responding
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -f http://localhost:5173/ || exit 1
+
+# Entry point script with .env wait logic
+COPY docker/frontend-entrypoint.sh /app/
+USER root
+RUN chmod +x /app/frontend-entrypoint.sh
+USER frontend
+
+ENTRYPOINT ["/sbin/tini", "--", "/app/frontend-entrypoint.sh"]

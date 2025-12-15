@@ -1,0 +1,9 @@
+# Deployment state files - auto-generated during deployment
+.deploy_state
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.bak

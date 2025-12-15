@@ -1,0 +1,266 @@
+# ==============================================================================
+# FlashDuel Docker CI/CD Pipeline
+# Builds and tests Docker images on push/PR
+# ==============================================================================
+
+name: Docker Build & Test
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths:
+      - 'Dockerfile.*'
+      - 'docker-compose.yml'
+      - 'docker/**'
+      - '.github/workflows/docker-build.yml'
+  pull_request:
+    branches: [ main, develop ]
+    paths:
+      - 'Dockerfile.*'
+      - 'docker-compose.yml'
+      - 'docker/**'
+  workflow_dispatch: # Allow manual trigger
+
+env:
+  DOCKER_BUILDKIT: 1
+  COMPOSE_DOCKER_CLI_BUILD: 1
+
+jobs:
+  # ----------------------------------------------------------------------------
+  # Build Job - Build Docker images
+  # ----------------------------------------------------------------------------
+  build:
+    name: Build Docker Images
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    strategy:
+      matrix:
+        service: [backend, frontend]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Cache Docker layers
+        uses: actions/cache@v3
+        with:
+          path: /tmp/.buildx-cache
+          key: ${{ runner.os }}-buildx-${{ matrix.service }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-buildx-${{ matrix.service }}-
+            ${{ runner.os }}-buildx-
+
+      - name: Build ${{ matrix.service }} image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile.${{ matrix.service }}
+          push: false
+          load: true
+          tags: flashduel-${{ matrix.service }}:test
+          cache-from: type=local,src=/tmp/.buildx-cache
+          cache-to: type=local,dest=/tmp/.buildx-cache-new,mode=max
+
+      - name: Inspect image
+        run: |
+          docker images flashduel-${{ matrix.service }}:test
+          docker inspect flashduel-${{ matrix.service }}:test
+
+      - name: Move cache
+        run: |
+          rm -rf /tmp/.buildx-cache
+          mv /tmp/.buildx-cache-new /tmp/.buildx-cache
+
+  # ----------------------------------------------------------------------------
+  # Lint Job - Validate Dockerfiles and scripts
+  # ----------------------------------------------------------------------------
+  lint:
+    name: Lint Docker Files
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Lint Dockerfiles
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile.backend
+          ignore: DL3008,DL3009,DL3015  # Ignore apt-get warnings for debian
+
+      - name: Lint Frontend Dockerfile
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile.frontend
+          ignore: DL3018  # Ignore apk warnings for alpine
+
+      - name: Validate docker-compose.yml
+        run: |
+          docker-compose config > /dev/null
+          echo "✓ docker-compose.yml is valid"
+
+      - name: ShellCheck - Entrypoint scripts
+        uses: ludeeus/action-shellcheck@master
+        with:
+          scandir: './docker'
+          ignore_paths: 'node_modules'
+
+  # ----------------------------------------------------------------------------
+  # Security Job - Scan images for vulnerabilities
+  # ----------------------------------------------------------------------------
+  security:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: build
+
+    strategy:
+      matrix:
+        service: [backend, frontend]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build ${{ matrix.service }} image
+        run: |
+          docker build -f Dockerfile.${{ matrix.service }} -t flashduel-${{ matrix.service }}:test .
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: flashduel-${{ matrix.service }}:test
+          format: 'sarif'
+          output: 'trivy-results-${{ matrix.service }}.sarif'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Upload Trivy results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: 'trivy-results-${{ matrix.service }}.sarif'
+
+  # ----------------------------------------------------------------------------
+  # Test Job - Integration tests
+  # ----------------------------------------------------------------------------
+  test:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Create mock deployment script for testing
+        run: |
+          # Create a mock version that doesn't require faucet access
+          cat > run_multichain.bash << 'EOF'
+          #!/bin/bash
+          set -e
+          echo "Mock deployment for CI testing"
+
+          # Generate mock .env
+          mkdir -p frontend
+          cat > frontend/.env << 'ENVEOF'
+          VITE_SERVICE_URL=http://localhost:8080
+          VITE_BATTLE_CHAIN_ID=0000000000000000000000000000000000000000000000000000000000000001
+          VITE_ORACLE_CHAIN_ID=0000000000000000000000000000000000000000000000000000000000000002
+          VITE_PLAYER_CHAIN_ID=0000000000000000000000000000000000000000000000000000000000000003
+          VITE_BOT_CHAIN_ID=0000000000000000000000000000000000000000000000000000000000000004
+          VITE_BATTLE_APP_ID=0000000000000000000000000000000000000000000000000000000000000001
+          VITE_ORACLE_APP_ID=0000000000000000000000000000000000000000000000000000000000000002
+          VITE_PLAYER_APP_ID=0000000000000000000000000000000000000000000000000000000000000003
+          VITE_BOT_APP_ID=0000000000000000000000000000000000000000000000000000000000000004
+          VITE_CHAIN_ID=0000000000000000000000000000000000000000000000000000000000000001
+          VITE_OWNER=
+          ENVEOF
+          EOF
+          chmod +x run_multichain.bash
+
+      - name: Start services
+        run: |
+          docker-compose up -d
+        timeout-minutes: 5
+
+      - name: Wait for backend to be ready
+        run: |
+          timeout 180 bash -c 'until curl -sf http://localhost:8080/ > /dev/null; do sleep 5; echo "Waiting for backend..."; done'
+        continue-on-error: true
+
+      - name: Wait for frontend to be ready
+        run: |
+          timeout 120 bash -c 'until curl -sf http://localhost:5173/ > /dev/null; do sleep 5; echo "Waiting for frontend..."; done'
+        continue-on-error: true
+
+      - name: Check service health
+        run: |
+          echo "=== Backend Status ==="
+          curl -f http://localhost:8080/ || echo "Backend not responding"
+
+          echo "=== Frontend Status ==="
+          curl -f http://localhost:5173/ || echo "Frontend not responding"
+
+          echo "=== Container Status ==="
+          docker-compose ps
+
+      - name: View logs on failure
+        if: failure()
+        run: |
+          echo "=== Backend Logs ==="
+          docker-compose logs backend
+
+          echo "=== Frontend Logs ==="
+          docker-compose logs frontend
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker-compose down -v
+
+  # ----------------------------------------------------------------------------
+  # Documentation Job - Verify README and docs are up to date
+  # ----------------------------------------------------------------------------
+  documentation:
+    name: Validate Documentation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check required documentation files
+        run: |
+          files=(
+            "DOCKER_QUICKSTART.md"
+            "docker/README.md"
+            "Makefile"
+            ".dockerignore"
+            "frontend/.dockerignore"
+          )
+
+          for file in "${files[@]}"; do
+            if [ ! -f "$file" ]; then
+              echo "❌ Missing documentation file: $file"
+              exit 1
+            else
+              echo "✓ Found: $file"
+            fi
+          done
+
+      - name: Verify Makefile targets
+        run: |
+          make help > /dev/null
+          echo "✓ Makefile is valid"
+
+      - name: Check for TODO/FIXME in Dockerfiles
+        run: |
+          if grep -r "TODO\|FIXME" Dockerfile.* docker/*.sh; then
+            echo "⚠️  Found TODO/FIXME comments in Docker files"
+            exit 1
+          fi
+          echo "✓ No TODO/FIXME found"

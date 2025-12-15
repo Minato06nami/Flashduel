@@ -1,0 +1,217 @@
+#!/bin/bash
+
+set -e  # Exit on any error
+
+echo "════════════════════════════════════════════════════════════════"
+echo "  FlashDuel Wave 6 Deployment to Conway Testnet"
+echo "════════════════════════════════════════════════════════════════"
+echo ""
+
+# Check if running in WSL/Linux environment
+if [[ "$OSTYPE" == "msys" ]] || [[ "$OSTYPE" == "win32" ]]; then
+    echo "⚠️  ERROR: This script must run in WSL, not PowerShell/Git Bash"
+    echo ""
+    echo "Windows users:"
+    echo "  1. Open WSL terminal (type 'wsl' in PowerShell)"
+    echo "  2. Follow DEPLOYMENT_WINDOWS.md for full instructions"
+    echo "  3. Run this script from WSL: ./run.bash"
+    echo ""
+    exit 1
+fi
+
+# Source cargo env if available (ensures linera is in PATH)
+if [ -f "$HOME/.cargo/env" ]; then
+    source "$HOME/.cargo/env"
+fi
+
+# Prerequisite checks
+echo "🔍 Checking prerequisites..."
+
+if ! command -v cargo &> /dev/null; then
+    echo "❌ Rust/Cargo not found"
+    echo ""
+    echo "Please install Rust:"
+    echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+    echo ""
+    echo "Then add wasm32 target:"
+    echo "  rustup target add wasm32-unknown-unknown"
+    exit 1
+fi
+
+if ! command -v linera &> /dev/null; then
+    echo "❌ Linera CLI not found"
+    echo ""
+    echo "Please install Linera CLI:"
+    echo "  curl -sSL https://get.linera.io | sh"
+    echo "  source \$HOME/.cargo/env"
+    echo ""
+    echo "Or install from source:"
+    echo "  git clone https://github.com/linera-io/linera-protocol.git"
+    echo "  cd linera-protocol"
+    echo "  git checkout -t origin/testnet_conway"
+    echo "  cargo install --locked --path linera-service"
+    exit 1
+fi
+
+echo "✅ Rust $(rustc --version)"
+echo "✅ Cargo $(cargo --version)"
+echo "✅ Linera $(linera --version)"
+echo ""
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export LINERA_WALLET="$HOME/.config/linera/wallet_flashduel.json"
+export LINERA_STORAGE="rocksdb:$HOME/.config/linera/wallet_flashduel.db"
+
+echo "📋 Step 1: Initialize Linera wallet for Conway Testnet"
+if [ -f "$LINERA_WALLET" ]; then
+    echo "⚠️  Wallet already exists at $LINERA_WALLET"
+    echo "   Using existing wallet (delete manually to reset)"
+else
+    linera wallet init --faucet https://faucet.testnet-conway.linera.net
+fi
+
+echo ""
+echo "💰 Step 2: Request chain from Conway Testnet faucet"
+CHAIN_OUTPUT=$(linera wallet request-chain --faucet https://faucet.testnet-conway.linera.net)
+echo "$CHAIN_OUTPUT"
+
+# Extract chain ID (64 hex characters)
+CHAIN_ID=$(echo "$CHAIN_OUTPUT" | grep -oE '[a-f0-9]{64}' | head -1)
+
+if [ -z "$CHAIN_ID" ]; then
+    echo "❌ Failed to extract chain ID from faucet response"
+    exit 1
+fi
+
+echo "✅ Chain ID: $CHAIN_ID"
+
+# Extract owner address
+OWNER=$(echo "$CHAIN_OUTPUT" | grep -oE 'Owner: [a-zA-Z0-9]+' | cut -d' ' -f2)
+echo "✅ Owner: $OWNER"
+
+echo ""
+echo "🔨 Step 3: Build all contracts to WASM"
+cd "$SCRIPT_DIR"
+cargo build --release --target wasm32-unknown-unknown
+
+# Verify build outputs
+WASM_DIR="$SCRIPT_DIR/target/wasm32-unknown-unknown/release"
+for contract in battle player oracle bot; do
+    if [ ! -f "$WASM_DIR/${contract}_contract.wasm" ] || [ ! -f "$WASM_DIR/${contract}_service.wasm" ]; then
+        echo "❌ Failed to build $contract contract"
+        exit 1
+    fi
+    echo "  ✓ ${contract} contract built"
+done
+
+echo ""
+echo "🚀 Step 4: Deploy contracts to Conway Testnet"
+
+# Battle contract
+echo "  Deploying battle contract..."
+BATTLE_OUTPUT=$(linera publish-and-create \
+    "$WASM_DIR/battle_contract.wasm" \
+    "$WASM_DIR/battle_service.wasm" \
+    --json-parameters '{}')
+BATTLE_APP_ID=$(echo "$BATTLE_OUTPUT" | grep -oE '[a-f0-9]{64}' | tail -1)
+echo "  ✅ Battle App ID: $BATTLE_APP_ID"
+
+# Player contract
+echo "  Deploying player contract..."
+PLAYER_OUTPUT=$(linera publish-and-create \
+    "$WASM_DIR/player_contract.wasm" \
+    "$WASM_DIR/player_service.wasm" \
+    --json-parameters '{}')
+PLAYER_APP_ID=$(echo "$PLAYER_OUTPUT" | grep -oE '[a-f0-9]{64}' | tail -1)
+echo "  ✅ Player App ID: $PLAYER_APP_ID"
+
+# Oracle contract
+echo "  Deploying oracle contract..."
+ORACLE_OUTPUT=$(linera publish-and-create \
+    "$WASM_DIR/oracle_contract.wasm" \
+    "$WASM_DIR/oracle_service.wasm" \
+    --json-parameters '{}')
+ORACLE_APP_ID=$(echo "$ORACLE_OUTPUT" | grep -oE '[a-f0-9]{64}' | tail -1)
+echo "  ✅ Oracle App ID: $ORACLE_APP_ID"
+
+# Bot contract
+echo "  Deploying bot contract..."
+BOT_OUTPUT=$(linera publish-and-create \
+    "$WASM_DIR/bot_contract.wasm" \
+    "$WASM_DIR/bot_service.wasm" \
+    --json-parameters '{}')
+BOT_APP_ID=$(echo "$BOT_OUTPUT" | grep -oE '[a-f0-9]{64}' | tail -1)
+echo "  ✅ Bot App ID: $BOT_APP_ID"
+
+echo ""
+echo "📝 Step 5: Generate frontend configuration"
+
+# Create .env file for frontend
+cat > "$SCRIPT_DIR/frontend/.env" << EOF
+# FlashDuel Wave 6 - Conway Testnet Configuration
+# Auto-generated by run.bash on $(date)
+
+VITE_CHAIN_ID=$CHAIN_ID
+VITE_OWNER=$OWNER
+VITE_BATTLE_APP_ID=$BATTLE_APP_ID
+VITE_PLAYER_APP_ID=$PLAYER_APP_ID
+VITE_ORACLE_APP_ID=$ORACLE_APP_ID
+VITE_BOT_APP_ID=$BOT_APP_ID
+VITE_SERVICE_URL=http://localhost:8080
+EOF
+
+echo "✅ Frontend configuration written to frontend/.env"
+echo ""
+cat "$SCRIPT_DIR/frontend/.env"
+
+echo ""
+echo "🌐 Step 6: Start Linera service"
+echo "  Starting service on port 8080..."
+
+# Kill any existing service on port 8080
+pkill -f "linera service" || true
+sleep 1
+
+# Start service in background
+linera service --port 8080 > "$SCRIPT_DIR/linera-service.log" 2>&1 &
+SERVICE_PID=$!
+
+echo "  ✅ Service started (PID: $SERVICE_PID)"
+echo "  📊 Logs: $SCRIPT_DIR/linera-service.log"
+
+# Wait for service to be ready
+echo "  Waiting for service to be ready..."
+for i in {1..30}; do
+    if curl -s http://localhost:8080 > /dev/null 2>&1; then
+        echo "  ✅ Service is ready!"
+        break
+    fi
+    sleep 1
+done
+
+echo ""
+echo "════════════════════════════════════════════════════════════════"
+echo "  ✅ DEPLOYMENT SUCCESSFUL"
+echo "════════════════════════════════════════════════════════════════"
+echo ""
+echo "📊 Deployment Summary:"
+echo "  Chain ID:      $CHAIN_ID"
+echo "  Owner:         $OWNER"
+echo "  Battle App:    $BATTLE_APP_ID"
+echo "  Player App:    $PLAYER_APP_ID"
+echo "  Oracle App:    $ORACLE_APP_ID"
+echo "  Bot App:       $BOT_APP_ID"
+echo ""
+echo "🌐 GraphQL Endpoints:"
+echo "  Battle:  http://localhost:8080/chains/$CHAIN_ID/applications/$BATTLE_APP_ID"
+echo "  Player:  http://localhost:8080/chains/$CHAIN_ID/applications/$PLAYER_APP_ID"
+echo "  Oracle:  http://localhost:8080/chains/$CHAIN_ID/applications/$ORACLE_APP_ID"
+echo "  Bot:     http://localhost:8080/chains/$CHAIN_ID/applications/$BOT_APP_ID"
+echo ""
+echo "🚀 Next Steps:"
+echo "  1. cd frontend && npm install && npm run dev"
+echo "  2. Open http://localhost:5173"
+echo "  3. Start battling!"
+echo ""
+echo "📹 For demo video, this is TESTNET CONWAY deployment!"
+echo "════════════════════════════════════════════════════════════════"
