@@ -6,7 +6,7 @@
 # ------------------------------------------------------------------------------
 # Stage 1: Rust Builder - Compile WASM contracts
 # ------------------------------------------------------------------------------
-FROM rust:1.75-slim AS builder
+FROM rust:1.78-slim AS builder
 
 # Install essential build dependencies
 RUN apt-get update && apt-get install -y \
@@ -65,7 +65,7 @@ RUN ls -lh target/wasm32-unknown-unknown/release/*.wasm && \
 # ------------------------------------------------------------------------------
 # Stage 2: Linera CLI Builder
 # ------------------------------------------------------------------------------
-FROM rust:1.75-slim AS linera-builder
+FROM rust:1.78-slim AS linera-builder
 
 # Install dependencies for building Linera CLI
 RUN apt-get update && apt-get install -y \
