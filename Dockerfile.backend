@@ -63,7 +63,26 @@ RUN ls -lh target/wasm32-unknown-unknown/release/*.wasm && \
     test -f target/wasm32-unknown-unknown/release/bot_service.wasm
 
 # ------------------------------------------------------------------------------
-# Stage 2: Runtime - Linera CLI + Service Orchestration
+# Stage 2: Linera CLI Builder
+# ------------------------------------------------------------------------------
+FROM rust:1.75-slim AS linera-builder
+
+# Install dependencies for building Linera CLI
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    pkg-config \
+    libssl-dev \
+    curl \
+    git \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Linera CLI from crates.io
+ENV LINERA_VERSION=0.15.6
+RUN cargo install linera-service --version ${LINERA_VERSION} --locked
+
+# ------------------------------------------------------------------------------
+# Stage 3: Runtime - Linera Service + Orchestration
 # ------------------------------------------------------------------------------
 FROM debian:bookworm-slim
 
@@ -74,6 +93,7 @@ RUN apt-get update && apt-get install -y \
     bash \
     procps \
     grep \
+    jq \
     # Node.js 20 for background services
     && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y nodejs \
@@ -84,17 +104,15 @@ RUN useradd -m -s /bin/bash linera && \
     mkdir -p /app /data /logs && \
     chown -R linera:linera /app /data /logs
 
-# Install Linera CLI (pinned version matching protocol)
-ENV LINERA_VERSION=0.15.6
-RUN curl -L "https://github.com/linera-io/linera-protocol/releases/download/v${LINERA_VERSION}/linera-linux-amd64" \
-    -o /usr/local/bin/linera && \
-    chmod +x /usr/local/bin/linera && \
+# Copy Linera CLI from linera-builder stage
+COPY --from=linera-builder /usr/local/cargo/bin/linera /usr/local/bin/linera
+RUN chmod +x /usr/local/bin/linera && \
     linera --version
 
 # Set working directory
 WORKDIR /app
 
-# Copy WASM artifacts from builder
+# Copy WASM artifacts from builder (Stage 1)
 COPY --from=builder /build/target/wasm32-unknown-unknown/release/*.wasm /app/target/wasm32-unknown-unknown/release/
 
 # Copy deployment scripts
